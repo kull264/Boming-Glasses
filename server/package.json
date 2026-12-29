@@ -1,0 +1,23 @@
+{
+  "name": "boming-glasses-server",
+  "version": "1.0.0",
+  "private": true,
+  "license": "AGPL-3.0-or-later",
+  "description": "博明一眼镜后端服务（Node.js 22 + Express 5 + node:sqlite）",
+  "main": "src/server.js",
+  "scripts": {
+    "start": "node --disable-warning=ExperimentalWarning src/server.js",
+    "dev": "node --disable-warning=ExperimentalWarning --watch src/server.js",
+    "test": "node --disable-warning=ExperimentalWarning --test",
+    "db:reset": "node --disable-warning=ExperimentalWarning src/db/reset.js",
+    "db:backup": "node --disable-warning=ExperimentalWarning src/db/backup.js",
+    "passwd": "node --disable-warning=ExperimentalWarning src/db/set-password.js"
+  },
+  "engines": {
+    "node": ">=22.5.0"
+  },
+  "dependencies": {
+    "express": "^5.1.0",
+    "multer": "^2.0.2"
+  }
+}

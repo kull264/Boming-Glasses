@@ -1,0 +1,15 @@
+{
+  "name": "博明一眼镜 · 智能门店管家",
+  "short_name": "博明一",
+  "description": "面向中小眼镜店的验光 → 配镜 → 结算 → 出票一单闭环工具",
+  "start_url": "./index.html",
+  "scope": "./",
+  "display": "standalone",
+  "orientation": "portrait",
+  "background_color": "#f4f4f5",
+  "theme_color": "#059669",
+  "lang": "zh-CN",
+  "icons": [
+    { "src": "icon.svg", "sizes": "any", "type": "image/svg+xml", "purpose": "any maskable" }
+  ]
+}

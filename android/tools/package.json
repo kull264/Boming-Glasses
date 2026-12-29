@@ -1,0 +1,8 @@
+{
+  "private": true,
+  "license": "AGPL-3.0-or-later",
+  "dependencies": {
+    "javascript-obfuscator": "^4.2.2",
+    "terser": "^5.51.4"
+  }
+}

@@ -1,0 +1,60 @@
+plugins {
+    id 'com.android.application'
+}
+
+// release 凭据不写死在工程里：从 android/keystore.properties 读取。
+// 该文件与 .jks 必须离线备份，丢失后无法为已安装用户升级。
+def keystorePropsFile = rootProject.file('keystore.properties')
+def keystoreProps = new Properties()
+if (keystorePropsFile.exists()) {
+    keystoreProps.load(new FileInputStream(keystorePropsFile))
+}
+
+android {
+    namespace 'com.boming.glasses'
+    compileSdk 34
+
+    defaultConfig {
+        applicationId 'com.boming.glasses'
+        minSdk 24
+        targetSdk 34
+        versionCode 1
+        versionName '1.0'
+    }
+
+    // 开源仓库不包含签名密钥：存在 android/keystore.properties 时使用发布签名；
+    // 缺失时回退到 debug 签名，仅用于本地构建验证。正式分发请自行生成 keystore 并离线备份。
+    def hasReleaseKeystore = keystorePropsFile.exists()
+    signingConfigs {
+        release {
+            if (hasReleaseKeystore) {
+                storeFile file(keystoreProps['storeFile'])
+                storePassword keystoreProps['storePassword']
+                keyAlias keystoreProps['keyAlias']
+                keyPassword keystoreProps['keyPassword']
+            }
+        }
+    }
+
+    buildTypes {
+        debug {
+            debuggable true
+            // 仅本机开发调试用；AOSP debug key 私钥公开，禁止对外分发
+        }
+        release {
+            debuggable false
+            minifyEnabled true
+            shrinkResources true
+            proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'
+            signingConfig hasReleaseKeystore ? signingConfigs.release : signingConfigs.debug
+            if (!hasReleaseKeystore) {
+                logger.warn('[boming] 未找到 android/keystore.properties，release 包使用 debug 签名（仅供本地测试，请勿对外分发）')
+            }
+        }
+    }
+
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+}

@@ -32,3 +32,6 @@ server/data/backups/
 .vscode/
 .DS_Store
 Thumbs.db
+
+# 构建期生成的 native pins（含每次构建的密钥分量，绝不提交）
+android/app/src/main/cpp/bmguard_pins.h

@@ -386,10 +386,13 @@ public class MainActivity extends Activity {
         if ("sw.js".equals(path)) return emptyResponse(404);
 
         // 主文档：assets/index.html 已被移除，唯一副本是加密的 app.bin
+        // 解密在 libbmguard.so 内完成：先校验 app.bin 指纹与本 APK 签名证书白名单，
+        // 任一不符（资产被换 / 被重打包）返回 null，这里按 500 拒绝出页面
         if ("index.html".equals(path)) {
             try {
                 byte[] blob = readAll(getAssets().open("app.bin"));
-                String html = AssetCrypto.decrypt(blob);
+                String html = AssetCrypto.decrypt(blob, signingCertSha256());
+                if (html == null) return emptyResponse(500);
                 Map<String, String> headers = new HashMap<>();
                 headers.put("Access-Control-Allow-Origin", "*");
                 headers.put("Cache-Control", "no-store");
@@ -414,6 +417,33 @@ public class MainActivity extends Activity {
     }
 
     /** Android minSdk 24 不能用 InputStream.readAllBytes()，手写循环 */
+    /**
+     * 本 APK 签名证书 DER 的 SHA-256，交给 native 层与白名单比对。
+     * 换 keystore 重签名的包拿不到正确摘要，libbmguard 会拒绝解密 app.bin。
+     */
+    private byte[] signingCertSha256() {
+        try {
+            android.content.pm.PackageManager pm = getPackageManager();
+            android.content.pm.Signature sig;
+            if (Build.VERSION.SDK_INT >= 28) {
+                android.content.pm.PackageInfo pi = pm.getPackageInfo(getPackageName(),
+                        android.content.pm.PackageManager.GET_SIGNING_CERTIFICATES);
+                android.content.pm.SigningInfo si = pi.signingInfo;
+                android.content.pm.Signature[] signers = si.hasMultipleSigners()
+                        ? si.getApkContentsSigners()
+                        : si.getSigningCertificateHistory();
+                sig = signers[0];
+            } else {
+                sig = pm.getPackageInfo(getPackageName(),
+                        android.content.pm.PackageManager.GET_SIGNATURES).signatures[0];
+            }
+            java.security.MessageDigest md = java.security.MessageDigest.getInstance("SHA-256");
+            return md.digest(sig.toByteArray());
+        } catch (Exception e) {
+            return new byte[0]; /* native 侧长度校验不过，按拒绝处理 */
+        }
+    }
+
     private static byte[] readAll(InputStream in) throws IOException {
         ByteArrayOutputStream out = new ByteArrayOutputStream();
         byte[] buf = new byte[8192];

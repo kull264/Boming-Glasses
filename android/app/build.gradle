@@ -13,26 +13,36 @@ if (keystorePropsFile.exists()) {
 android {
     namespace 'com.boming.glasses'
     compileSdk 34
+    ndkVersion '26.1.10909125'
 
     defaultConfig {
         applicationId 'com.boming.glasses'
         minSdk 24
         targetSdk 34
-        versionCode 1
-        versionName '1.0'
+        versionCode 2
+        versionName '1.1'
+        ndk {
+            // 只打包真机 ABI，控制体积
+            abiFilters 'armeabi-v7a', 'arm64-v8a'
+        }
     }
 
-    // 开源仓库不包含签名密钥：存在 android/keystore.properties 时使用发布签名；
-    // 缺失时回退到 debug 签名，仅用于本地构建验证。正式分发请自行生成 keystore 并离线备份。
-    def hasReleaseKeystore = keystorePropsFile.exists()
+    externalNativeBuild {
+        cmake {
+            path 'src/main/cpp/CMakeLists.txt'
+            version '3.22.1'
+        }
+    }
+
     signingConfigs {
         release {
-            if (hasReleaseKeystore) {
-                storeFile file(keystoreProps['storeFile'])
-                storePassword keystoreProps['storePassword']
-                keyAlias keystoreProps['keyAlias']
-                keyPassword keystoreProps['keyPassword']
+            if (!keystorePropsFile.exists()) {
+                throw new GradleException('缺少 keystore.properties，拒绝构建未签名的 release 包')
             }
+            storeFile file(keystoreProps['storeFile'])
+            storePassword keystoreProps['storePassword']
+            keyAlias keystoreProps['keyAlias']
+            keyPassword keystoreProps['keyPassword']
         }
     }
 
@@ -46,10 +56,7 @@ android {
             minifyEnabled true
             shrinkResources true
             proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'
-            signingConfig hasReleaseKeystore ? signingConfigs.release : signingConfigs.debug
-            if (!hasReleaseKeystore) {
-                logger.warn('[boming] 未找到 android/keystore.properties，release 包使用 debug 签名（仅供本地测试，请勿对外分发）')
-            }
+            signingConfig signingConfigs.release
         }
     }
 

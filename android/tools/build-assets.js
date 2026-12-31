@@ -8,12 +8,13 @@
  *     android/.../AssetCrypto.java    与本次加密配套的解密类（密钥由本脚本统一生成）
  *     android/.../assets/index.html   明文页面被删除
  *
- * 运行： cd android/tools && npm install && node build-assets.js
+ * 运行： cd android/.buildtools && node build-assets.js
  */
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
 const vm = require('vm');
+const { execFileSync } = require('child_process');
 const { minify } = require('terser');
 const JavaScriptObfuscator = require('javascript-obfuscator');
 
@@ -28,7 +29,11 @@ const JAVA_DIR = path.join(ANDROID, 'app', 'src', 'main', 'java', 'com', 'boming
 const SRC = fs.readFileSync(path.join(APP, 'index.html'), 'utf8');
 const SCRIPT_RE = /<script>([\s\S]*?)<\/script>/g;
 
-/* ---- 固定种子派生密钥：密钥本身只以常量数组形式出现在 dex 里 ---- */
+/* ---- 固定种子派生密钥 + 每次构建随机第三分量 ----
+ *   AES 密钥 = A ^ B ^ C。A/B 是固定种子（保留历史兼容），C 每次构建随机。
+ *   三份分量只以常量数组形式写进 native 层（bmguard_pins.h -> libbmguard.so），
+ *   classes.dex 里不再出现任何密钥字节。 */
+const crypto2 = crypto;
 function prngBytes(seed, n) {
   let x = seed >>> 0;
   const out = [];
@@ -40,51 +45,102 @@ function prngBytes(seed, n) {
 }
 const KEY_A = prngBytes(0x5a17c0de, 32);
 const KEY_B = prngBytes(0x424f4d31, 32);
+const KEY_C = crypto2.randomBytes(32);            /* 随机第三分量，仅存在于 pins 头 */
 const IV_BYTES = prngBytes(0x49565231, 16);
 const IV = Buffer.from(IV_BYTES);
-const KEY = Buffer.from(KEY_A.map((v, i) => v ^ KEY_B[i]));
+const KEY = Buffer.from(KEY_A.map((v, i) => v ^ KEY_B[i] ^ KEY_C[i]));
 const MAGIC = Buffer.from('BMG1', 'ascii');
 
-const javaBytes = (arr) => arr.map(b => `(byte)0x${b.toString(16).padStart(2, '0').toUpperCase()}`).join(', ');
+const CPP_DIR = path.join(ANDROID, 'app', 'src', 'main', 'cpp');
 
+const javaBytes = (arr) => arr.map(b => `(byte)0x${b.toString(16).padStart(2, '0').toUpperCase()}`).join(', ');
+const cBytes = (arr, per) => arr.map(b => `0x${b.toString(16).padStart(2, '0').toUpperCase()}`).join(', ');
+
+/* ---- 签名证书指纹：从 keystore 现算，作为 native 白名单 ---- */
+const KEYTOOL_CANDIDATES = [
+  process.env.JAVA_HOME ? path.join(process.env.JAVA_HOME, 'bin', 'keytool.exe') : null,
+  'C:/Program Files/Java/jdk-21.0.11/bin/keytool.exe',
+  'C:/Program Files/Java/latest/bin/keytool.exe',
+  'keytool'
+].filter(Boolean);
+function certSha256(keystoreFile, alias, storepass) {
+  for (const kt of KEYTOOL_CANDIDATES) {
+    try {
+      const der = execFileSync(kt, [
+        '-exportcert', '-keystore', keystoreFile, '-alias', alias,
+        '-storepass', storepass
+      ], { maxBuffer: 8 * 1024 * 1024 });
+      if (der && der.length > 0) return crypto2.createHash('sha256').update(der).digest();
+    } catch (e) { /* 换下一个候选 */ }
+  }
+  return null; /* 全部失败时跳过（如本机没有 debug.keystore） */
+}
+function loadKeystoreProps() {
+  const f = path.join(ANDROID, 'keystore.properties');
+  if (!fs.existsSync(f)) return null;
+  const props = {};
+  for (const line of fs.readFileSync(f, 'utf8').split(/\r?\n/)) {
+    const m = line.match(/^([A-Za-z0-9_.]+)=(.*)$/);
+    if (m) props[m[1]] = m[2];
+  }
+  return props;
+}
+const ksProps = loadKeystoreProps();
+const REL_CERT = ksProps
+  ? certSha256(path.resolve(ANDROID, 'app', ksProps.storeFile), ksProps.keyAlias, ksProps.storePassword)
+  : null;
+const DBG_CERT = certSha256(
+  path.join(process.env.USERPROFILE || process.env.HOME || '', '.android', 'debug.keystore'),
+  'androiddebugkey', 'android');
+
+/* ---- 薄 Java 壳：AES 与完整性校验全部在 libbmguard.so 里 ---- */
 const ASSET_CRYPTO_JAVA = `package com.boming.glasses;
 
-import java.util.Arrays;
-import java.nio.ByteBuffer;
-import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
 
-import javax.crypto.Cipher;
-import javax.crypto.spec.IvParameterSpec;
-import javax.crypto.spec.SecretKeySpec;
-
-/** 由 build-assets.js 生成，勿手工编辑。页面载荷不在 assets 里以明文存在。 */
+/**
+ * 由 build-assets.js 生成，勿手工编辑。
+ * AES 密钥、IV、app.bin 指纹、签名证书白名单全部在 native 层（libbmguard.so），
+ * dex 里没有任何密钥常量；nDecode 校验失败（资产被换 / 重签名）时返回 null。
+ */
 final class AssetCrypto {
-    private static final byte[] A = { ${javaBytes(KEY_A)} };
-    private static final byte[] B = { ${javaBytes(KEY_B)} };
-    private static final byte[] IV = { ${javaBytes(IV_BYTES)} };
-    private static final byte[] MAGIC = { 'B', 'M', 'G', '1' };
+    static { System.loadLibrary("bmguard"); }
 
-    private static byte[] key() {
-        byte[] k = new byte[32];
-        for (int i = 0; i < 32; i++) k[i] = (byte) (A[i] ^ B[i]);
-        return k;
-    }
+    private static native byte[] nDecode(byte[] blob, byte[] certSha);
 
-    /** 输入格式：BMG1 + 4 字节大端明文长度 + AES-256-CBC 密文 */
-    static String decrypt(byte[] blob) throws Exception {
-        if (blob.length < 8 || !Arrays.equals(Arrays.copyOf(blob, 4), MAGIC))
-            throw new IllegalArgumentException("bad asset header");
-        int len = ByteBuffer.wrap(blob, 4, 4).order(ByteOrder.BIG_ENDIAN).getInt();
-        byte[] enc = Arrays.copyOfRange(blob, 8, blob.length);
-        Cipher c = Cipher.getInstance("AES/CBC/PKCS5Padding");
-        c.init(Cipher.DECRYPT_MODE, new SecretKeySpec(key(), "AES"), new IvParameterSpec(IV));
-        byte[] plain = c.doFinal(enc);
-        if (plain.length != len) throw new IllegalArgumentException("asset length mismatch");
-        return new String(plain, StandardCharsets.UTF_8);
+    private AssetCrypto() {}
+
+    /** 输入：BMG1 + 4 字节大端明文长度 + AES-256-CBC 密文。校验失败返回 null。 */
+    static String decrypt(byte[] blob, byte[] certSha) {
+        final byte[] plain = nDecode(blob, certSha);
+        return plain == null ? null : new String(plain, StandardCharsets.UTF_8);
     }
 }
 `;
+
+/* ---- native pins 头：密钥分量 + 完整性锚点，构建期注入 ---- */
+function pinsHeader(binSha, certShas) {
+  const certs = certShas.map(sha => `    { ${cBytes(sha)} }`).join(',\n');
+  return `/* 由 build-assets.js 生成，勿手工编辑。与 assets/app.bin 一一配套。 */
+#pragma once
+#include <stdint.h>
+
+/* AES 密钥分量：KEY = KG_A ^ KG_B ^ KG_C（仅在 native 内部拼装） */
+static const uint8_t KG_A[32] = { ${cBytes(KEY_A)} };
+static const uint8_t KG_B[32] = { ${cBytes(KEY_B)} };
+static const uint8_t KG_C[32] = { ${cBytes(KEY_C)} };
+static const uint8_t GIV[16]  = { ${cBytes(IV_BYTES)} };
+
+/* app.bin 整体 SHA-256（防资产替换） */
+static const uint8_t BIN_SHA[32] = { ${cBytes(binSha)} };
+
+/* 允许的 APK 签名证书 DER SHA-256 白名单（防重打包换签名） */
+#define CERT_SHA_COUNT ${certShas.length}
+static const uint8_t CERT_SHA[CERT_SHA_COUNT][32] = {
+${certs}
+};
+`;
+}
 
 (async () => {
   /* 1. 合并两个内联 script（都是同步脚本，顺序保持） */
@@ -154,7 +210,7 @@ final class AssetCrypto {
     return '';
   });
 
-  /* 5. 产物：预览页（未加密）、加密载荷、原生解密类 */
+  /* 5. 产物：预览页（未加密）、加密载荷、native pins 头、薄 Java 壳 */
   fs.writeFileSync(path.join(APP, '__obf_preview.html'), outHtml, 'utf8');
 
   const plain = Buffer.from(outHtml, 'utf8');
@@ -165,6 +221,17 @@ final class AssetCrypto {
   const blob = Buffer.concat([MAGIC, lenBuf, enc]);
   fs.writeFileSync(path.join(ASSETS, 'app.bin'), blob);
   fs.writeFileSync(path.join(JAVA_DIR, 'AssetCrypto.java'), ASSET_CRYPTO_JAVA, 'utf8');
+
+  /* 5.5 native pins：app.bin 整体 SHA-256 + 签名证书白名单注入 libbmguard */
+  const binSha = crypto.createHash('sha256').update(blob).digest();
+  const certShas = [];
+  if (REL_CERT) certShas.push(REL_CERT);
+  if (DBG_CERT) certShas.push(DBG_CERT);
+  if (certShas.length === 0) throw new Error('release 与 debug 证书指纹都算不出来，拒绝生成无完整性锚点的 pins');
+  if (!fs.existsSync(path.join(CPP_DIR, 'bmguard.cpp'))) {
+    throw new Error('缺 cpp/bmguard.cpp：native 守卫库源码不在位');
+  }
+  fs.writeFileSync(path.join(CPP_DIR, 'bmguard_pins.h'), pinsHeader(binSha, certShas), 'utf8');
 
   /* 6. 明文页面必须从 assets 移除 */
   const plainIndex = path.join(ASSETS, 'index.html');
@@ -185,7 +252,10 @@ final class AssetCrypto {
     actKeys: ACT_KEYS.length,
     htmlBytesEncrypted: plain.length,
     appBinBytes: blob.length,
+    appBinSha256: binSha.toString('hex'),
+    certWhitelist: certShas.map(s => s.toString('hex')),
     loopbackOk: true,
+    nativePins: path.join(CPP_DIR, 'bmguard_pins.h'),
     assetsIndexHtmlRemoved: !fs.existsSync(plainIndex)
   }, null, 2));
 })().catch(e => { console.error('BUILD_ASSETS_FAILED:', e.stack || e); process.exit(1); });
